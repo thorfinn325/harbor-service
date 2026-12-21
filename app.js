@@ -16,7 +16,7 @@ const CTL_PORT=+(process.env.CTL_PORT||19090);
 const COUNTRIES=(process.env.COUNTRIES||'JP,KR,US,TW').split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
 const REFRESH_SECONDS=+(process.env.REFRESH_SECONDS||2700);
 const FIRST_DELAY=+(process.env.FIRST_REFRESH_DELAY||5);
-const MAXN=+(process.env.MAX_PER_COUNTRY||3);
+const MAXN=+(process.env.MAX_PER_COUNTRY||5);
 // plain amd64 build (with_gvisor tag, GOAMD64=v3) — the build verified for
 // Unikraft; the -compatible (GOAMD64=v1) build died at `core -t` in-container.
 const CORE_URL='https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-v1.19.33.gz';
@@ -133,12 +133,12 @@ function writeConfigs(){
  COUNTRIES.forEach((cc,i)=>{
   const port=CORE_BASE+i,low=cc.toLowerCase();
   L.push(`  - name: in-${low}\n    type: vless\n    port: ${port}\n    listen: 127.0.0.1\n    udp: true\n    allow-insecure: true\n    users:\n      - username: u\n        uuid: "${UUID}"\n    ws-path: "/ch/${low}"`);
-  P.push(`  ${low}:\n    type: file\n    path: ${WORK}/lists/${low}.yaml\n    health-check:\n      enable: true\n      url: http://www.gstatic.com/generate_204\n      interval: 60\n      timeout: 8000\n      lazy: false`);
-  G.push(`  - name: HOME-${cc}\n    type: fallback\n    use: [${low}]\n    url: "http://www.gstatic.com/generate_204"\n    interval: 60\n    lazy: false`);
+  P.push(`  ${low}:\n    type: file\n    path: ${WORK}/lists/${low}.yaml\n    health-check:\n      enable: true\n      url: http://www.gstatic.com/generate_204\n      interval: 60\n      timeout: 5000\n      lazy: false`);
+  G.push(`  - name: HOME-${cc}\n    type: url-test\n    use: [${low}]\n    url: "http://www.gstatic.com/generate_204"\n    interval: 60\n    tolerance: 50\n    lazy: false`);
   R.push(`  - IN-NAME,in-${low},HOME-${cc}`);
  });
  fs.writeFileSync(WORK+'/core.yaml',
-`mode: rule\nlog-level: error\nipv6: false\ngeodata-mode: false\ngeo-auto-update: false\ntcp-concurrent: false\nunified-delay: false\nprofile:\n  store-selected: false\n  store-fake-ip: false\nexternal-controller: 127.0.0.1:${CTL_PORT}\ndns:\n  enable: true\n  ipv6: false\n  cache-algorithm: arc\n  nameserver: [1.1.1.1, 8.8.8.8]\nlisteners:\n${L.join('\n')}\nproxy-providers:\n${P.join('\n')}\nproxy-groups:\n${G.join('\n')}\nrules:\n${R.join('\n')}\n  - MATCH,REJECT\n`);
+`mode: rule\nlog-level: error\nipv6: false\ngeodata-mode: false\ngeo-auto-update: false\ntcp-concurrent: true\nunified-delay: true\nprofile:\n  store-selected: false\n  store-fake-ip: false\nexternal-controller: 127.0.0.1:${CTL_PORT}\ndns:\n  enable: true\n  ipv6: false\n  cache-algorithm: arc\n  nameserver: [1.1.1.1, 8.8.8.8]\nlisteners:\n${L.join('\n')}\nproxy-providers:\n${P.join('\n')}\nproxy-groups:\n${G.join('\n')}\nrules:\n${R.join('\n')}\n  - MATCH,REJECT\n`);
  const handles=COUNTRIES.map((cc,i)=>`\thandle /ch/${cc.toLowerCase()} {\n\t\treverse_proxy 127.0.0.1:${CORE_BASE+i}\n\t}`).join('\n');
  fs.writeFileSync(WORK+'/edge.conf',
 `{\n\tauto_https off\n\tadmin off\n\tlog {\n\t\toutput file ${WORK}/edge-access.log\n\t\tformat json\n\t}\n}\n:${EDGE_PORT} {\n\tlog\n\thandle /feed-${TOKEN} {\n\t\troot * ${WORK}/feed\n\t\trewrite * /list.txt\n\t\theader Content-Type "text/plain; charset=utf-8"\n\t\tfile_server\n\t}\n${handles}\n\thandle {\n\t\theader Content-Type "text/html; charset=utf-8"\n\t\trespond "<!doctype html><html><head><meta charset=utf-8><title>Harbor</title></head><body><h1>Harbor</h1><p>Service is running.</p></body></html>" 200\n\t}\n}\n`);
@@ -195,11 +195,23 @@ function block(cfg,tag){
  if(a<0||b<0||b<a)return'';
  return cfg.slice(a+tag.length+2,b).trim();
 }
-function validCand(cc,cfg,speed){
+function validCand(cc,cfg,speed,meta){
  const{server,port,proto}=parseMeta(cfg);
  if(!net.isIPv4(server)||!port||proto!=='tcp')return null;
  if(!['ca','cert','key'].every(t=>block(cfg,t)))return null;
- return{cc,server,port,speed,cfg};
+ return{cc,server,port,speed,cfg,...(meta||{})};
+}
+// Composite quality score. VPN Gate's published Speed is the volunteer's
+// line speed (often inflated), so weight it logarithmically and penalize
+// high ping, many concurrent sessions, and slow TCP connect from here.
+function quality(c){
+ const mbps=Math.max(1,(c.speed||0)/1e6);
+ let q=Math.log10(mbps)*30;
+ if(c.ping>0)q-=Math.min(40,c.ping/10);
+ if(c.sessions>0)q-=Math.min(30,c.sessions*1.5);
+ if(c.connectMs>0)q-=Math.min(40,c.connectMs/25);
+ if(c.verified)q+=10;
+ return q;
 }
 function parseCSV(text){
  const rows=[];let row=[],cur='',q=false;
@@ -227,7 +239,7 @@ async function fetchApi(want){
   let cfg,speed;
   try{cfg=Buffer.from(r[14].trim(),'base64').toString('utf8');speed=r[4]?Math.trunc(parseFloat(r[4])):0;}
   catch(e){continue;}
-  const c=validCand(cc,cfg,speed);
+  const c=validCand(cc,cfg,speed,{ping:parseFloat(r[3])||0,sessions:parseInt(r[7])||0});
   if(c)(out[cc]=out[cc]||[]).push(c);
  }
  return out;
@@ -244,25 +256,26 @@ async function fetchMirror(want){
   if(!want.has(cc)||(s.probe_reason||'').toLowerCase()!=='tcp'||!targets.length||!p)continue;
   (out[cc]=out[cc]||[]).push({server:targets[0].ip||'',port:targets[0].port||0,
    speed:s.speed_bps||0,last:s.last_seen_at||'',path:p,
+   ping:s.ping_ms||0,sessions:s.num_vpn_sessions||0,
    verified:((s.vpn_probe||{}).status==='verified')});
  }
- for(const cc in out)out[cc].sort((a,b)=>
-  (b.verified-a.verified)||String(b.last).localeCompare(String(a.last))||(b.speed-a.speed));
+ for(const cc in out)out[cc].sort((a,b)=>quality(b)-quality(a));
  return out;
 }
 async function fetchMirrorCfg(cc,m){
  try{
   const doc=JSON.parse((await fetchBuf(MIRROR_BASE+m.path,20000)).toString());
   const cfg=Buffer.from(doc.openvpn_config_base64,'base64').toString('utf8');
-  return validCand(cc,cfg,m.speed);
+  return validCand(cc,cfg,m.speed,{ping:m.ping,sessions:m.sessions,verified:m.verified,connectMs:m.connectMs});
  }catch(e){return null;}
 }
 function reachable(server,port){
  return new Promise(res=>{
+  const t0=Date.now();
   const s=net.createConnection({host:server,port});
   const done=v=>{s.destroy();res(v);};
-  s.setTimeout(4000);s.on('connect',()=>done(true));
-  s.on('timeout',()=>done(false));s.on('error',()=>done(false));
+  s.setTimeout(4000);s.on('connect',()=>done(Math.max(1,Date.now()-t0)));
+  s.on('timeout',()=>done(0));s.on('error',()=>done(0));
  });
 }
 async function filterReachable(items){
@@ -270,7 +283,7 @@ async function filterReachable(items){
  for(let i=0;i<items.length;i+=12){
   const chunk=items.slice(i,i+12);
   const res=await Promise.all(chunk.map(c=>reachable(c.server,c.port)));
-  chunk.forEach((c,j)=>{if(res[j])ok.push(c);});
+  chunk.forEach((c,j)=>{if(res[j]){c.connectMs=res[j];ok.push(c);}});
  }
  return ok;
 }
@@ -284,10 +297,17 @@ function render(c,name){
  return s;
 }
 async function providerAlive(cc){
+ // Map name -> last health-check delay ms (0 = alive, delay unknown).
  try{
   const doc=JSON.parse((await fetchBuf(`http://127.0.0.1:${CTL_PORT}/providers/proxies/${cc.toLowerCase()}`,10000)).toString());
-  return new Set((doc.proxies||[]).filter(p=>p.alive).map(p=>p.name));
- }catch(e){return new Set();}
+  const m=new Map();
+  for(const p of doc.proxies||[]){
+   if(!p.alive)continue;
+   const h=(p.history||[]).filter(x=>x.delay>0);
+   m.set(p.name,h.length?h[h.length-1].delay:0);
+  }
+  return m;
+ }catch(e){return new Map();}
 }
 function readList(p){
  const entries={},order=[];let cur=null,buf=[];
@@ -328,14 +348,22 @@ async function refreshOnce(){
   const{entries:old,order}=readList(p);
   const alive=await providerAlive(cc);
   const entries=[],used=new Set();
-  for(const n of order){
-   if(alive.has(n)&&entries.length<MAXN){entries.push(old[n]);used.add(serverOf(old[n]));}
+  // Keep healthy incumbents, but evict ones whose health-check delay is
+  // very high so better candidates can take their slot (previously alive
+  // nodes were kept forever regardless of speed).
+  const incumbents=order.filter(n=>alive.has(n))
+   .sort((a,b)=>(alive.get(a)||9999)-(alive.get(b)||9999));
+  for(const n of incumbents){
+   if(entries.length>=MAXN)break;
+   if((alive.get(n)||0)>1800&&entries.length>=2)continue;
+   entries.push(old[n]);used.add(serverOf(old[n]));
   }
   const kept=entries.length;let added=0;
   if(kept<MAXN&&api[cc]){
-   const cands=api[cc].filter(c=>!used.has(c.server));
+   const cands=api[cc].filter(c=>!used.has(c.server))
+    .sort((a,b)=>quality(b)-quality(a)).slice(0,60);
    const ok=await filterReachable(cands);
-   ok.sort((a,b)=>b.speed-a.speed);
+   ok.sort((a,b)=>quality(b)-quality(a));
    for(const c of ok){
     if(entries.length>=MAXN)break;
     if(used.has(c.server))continue;
@@ -345,6 +373,7 @@ async function refreshOnce(){
   if(entries.length<MAXN&&mirror[cc]){
    const items=mirror[cc].slice(0,24).filter(m=>!used.has(m.server));
    const ok=await filterReachable(items);
+   ok.sort((a,b)=>quality(b)-quality(a));
    for(const m of ok){
     if(entries.length>=MAXN)break;
     if(used.has(m.server))continue;
